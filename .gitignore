@@ -31,6 +31,7 @@ CLAUDE.md*
 tasks/
 .gitleaks.toml
 .gitleaks.local.toml
+.*-tools
 .*-version
 scripts/git-hooks/
 scripts/install-hooks.sh
