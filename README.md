@@ -2,8 +2,6 @@
 
 LoRA fine-tuning pipeline for [IndexTTS-2](https://github.com/index-tts/index-tts) voice cloning. Adapt the GPT model to a target speaker's voice with as few as ~50 audio clips.
 
-**This is the world's first LoRA fine-tuning implementation for IndexTTS-2.**
-
 ## How It Works
 
 IndexTTS-2 uses a GPT-2 backbone (`UnifiedVoice`) to predict semantic mel codes from text tokens, conditioned on speaker embeddings. This pipeline applies LoRA to all attention and MLP projections in the transformer:
