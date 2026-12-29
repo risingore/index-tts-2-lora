@@ -4,6 +4,7 @@ Applies LoRA to GPT-2 attention + MLP layers in UnifiedVoice.
 Uses precomputed features from extract_codec.py.
 
 Loss: text_weight * CE(text) + (1 - text_weight) * CE(mel)
+Both terms include the first stop token of each sequence and ignore padding.
 Optimizer: LoRA+ (B-matrix gets higher LR)
 """
 from __future__ import annotations
@@ -21,6 +22,19 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
+
+from lora_common import (
+    DEFAULT_LORA_ALPHA,
+    DEFAULT_LORA_DROPOUT,
+    DEFAULT_LORA_R,
+    attach_lora,
+    default_device,
+    load_gpt,
+    resolve_paths,
+)
+
+IGNORE_INDEX = -100
+LOG_EVERY_STEPS = 5
 
 
 def parse_args() -> argparse.Namespace:
@@ -40,9 +54,12 @@ def parse_args() -> argparse.Namespace:
                     help="Device (default: cuda if available)")
 
     # LoRA config
-    p.add_argument("--lora-r", type=int, default=16, help="LoRA rank (default: 16)")
-    p.add_argument("--lora-alpha", type=int, default=32, help="LoRA alpha (default: 32)")
-    p.add_argument("--lora-dropout", type=float, default=0.1, help="LoRA dropout (default: 0.1)")
+    p.add_argument("--lora-r", type=int, default=DEFAULT_LORA_R,
+                    help="LoRA rank (default: %(default)s)")
+    p.add_argument("--lora-alpha", type=int, default=DEFAULT_LORA_ALPHA,
+                    help="LoRA alpha (default: %(default)s)")
+    p.add_argument("--lora-dropout", type=float, default=DEFAULT_LORA_DROPOUT,
+                    help="LoRA dropout (default: %(default)s)")
 
     # Training config
     p.add_argument("--lr", type=float, default=5e-5, help="Base learning rate (default: 5e-5)")
@@ -57,8 +74,8 @@ def parse_args() -> argparse.Namespace:
                     help="Text loss weight in dual CE loss (default: 0.1)")
     p.add_argument("--max-grad-norm", type=float, default=1.0,
                     help="Max gradient norm for clipping (default: 1.0)")
-    p.add_argument("--num-workers", type=int, default=2,
-                    help="DataLoader workers (default: 2)")
+    p.add_argument("--num-workers", type=int, default=0,
+                    help="DataLoader workers (default: 0; the feature files are small)")
     p.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
     return p.parse_args()
 
@@ -67,23 +84,20 @@ class FinetuneDataset(Dataset):
     """Load precomputed features from .npz files."""
 
     def __init__(self, metadata_path: Path) -> None:
-        self.entries: list[dict[str, Any]] = []
+        # Feature files sit next to the metadata, so the directory can be moved freely.
         with open(metadata_path, encoding="utf-8") as f:
-            for line in f:
-                self.entries.append(json.loads(line))
+            self.paths = [metadata_path.parent / Path(json.loads(line)["npz"]).name for line in f]
 
     def __len__(self) -> int:
-        return len(self.entries)
+        return len(self.paths)
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
-        entry = self.entries[idx]
-        data = np.load(entry["npz"])
-        return {
-            "codes": torch.from_numpy(data["codes"].astype(np.int64)),
-            "condition": torch.from_numpy(data["condition"]).float(),
-            "emo_vec": torch.from_numpy(data["emo_vec"]).float(),
-            "text_tokens": torch.from_numpy(data["text_tokens"].astype(np.int64)),
-        }
+        with np.load(self.paths[idx]) as data:
+            return {
+                "codes": torch.from_numpy(data["codes"].astype(np.int64)),
+                "emo_vec": torch.from_numpy(data["emo_vec"]).float(),
+                "text_tokens": torch.from_numpy(data["text_tokens"].astype(np.int64)),
+            }
 
 
 def collate_fn(batch: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
@@ -99,166 +113,137 @@ def collate_fn(batch: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
         "codes_lengths": torch.tensor([len(c) for c in codes_list], dtype=torch.long),
         "text_tokens": text_padded,
         "text_lengths": torch.tensor([len(t) for t in text_list], dtype=torch.long),
-        "condition": torch.stack([b["condition"] for b in batch]),
         "emo_vec": torch.stack([b["emo_vec"] for b in batch]),
     }
 
 
+def add_boundary_tokens(
+    tokens: torch.Tensor, lengths: torch.Tensor, start_token: int, stop_token: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return (inputs, targets, valid mask) for [start, tokens..., stop] sequences.
+
+    Inputs are [start, tokens, stop]; targets are shifted by one. The first stop token is
+    a real target, because the model must keep learning where to stop. Everything after it
+    is padding: IGNORE_INDEX in the targets and False in the mask.
+    """
+    positions = torch.arange(tokens.shape[1] + 2, device=tokens.device).unsqueeze(0)
+    lengths = lengths.unsqueeze(1)
+    inputs = F.pad(tokens, (1, 1), value=stop_token)
+    inputs = inputs.masked_fill(positions > lengths, stop_token)
+    inputs[:, 0] = start_token
+    targets = F.pad(inputs[:, 1:], (0, 1), value=stop_token)
+    targets = targets.masked_fill(positions > lengths, IGNORE_INDEX)
+    return inputs, targets, positions <= lengths + 1
+
+
 def training_forward(
     model: Any,
-    speaker_cond: nn.Parameter,
+    speaker_cond: torch.Tensor,
     batch: dict[str, torch.Tensor],
-    text_weight: float,
-) -> tuple[torch.Tensor, dict[str, float]]:
-    """Compute dual CE loss (text + mel) for training."""
-    text_inputs = batch["text_tokens"]
-    text_lengths = batch["text_lengths"]
-    mel_codes = batch["codes"]
-    mel_codes_lengths = batch["codes_lengths"]
-    emo_vec = batch["emo_vec"]
-    B = text_inputs.shape[0]
+) -> tuple[torch.Tensor, torch.Tensor, int, int]:
+    """Return (text CE sum, mel CE sum, text target count, mel target count)."""
+    text_inputs, text_targets, text_mask = add_boundary_tokens(
+        batch["text_tokens"], batch["text_lengths"], model.start_text_token, model.stop_text_token,
+    )
+    mel_inputs, mel_targets, mel_mask = add_boundary_tokens(
+        batch["codes"], batch["codes_lengths"], model.start_mel_token, model.stop_mel_token,
+    )
 
-    speech_cond = speaker_cond.unsqueeze(0).expand(B, -1, -1)
-
-    text_inputs = model.set_text_padding(text_inputs.clone(), text_lengths)
-    text_inputs = F.pad(text_inputs, (0, 1), value=model.stop_text_token)
-
-    mel_codes = model.set_mel_padding(mel_codes.clone(), mel_codes_lengths)
-    mel_codes = F.pad(mel_codes, (0, 1), value=model.stop_mel_token)
-
-    use_speed = torch.zeros(B, dtype=torch.long, device=text_inputs.device)
-    duration_emb = model.speed_emb(use_speed)
-    duration_emb_half = model.speed_emb(torch.ones_like(use_speed))
-
+    batch_size = text_inputs.shape[0]
+    speed = torch.zeros(batch_size, 1, dtype=torch.long, device=text_inputs.device)
     conds = torch.cat(
-        (speech_cond + emo_vec.unsqueeze(1), duration_emb_half.unsqueeze(1), duration_emb.unsqueeze(1)),
+        (speaker_cond.unsqueeze(0) + batch["emo_vec"].unsqueeze(1),
+         model.speed_emb(speed + 1), model.speed_emb(speed)),
         dim=1,
     )
+    text_emb = model.text_embedding(text_inputs) + model.text_pos_embedding(text_inputs)
+    mel_emb = model.mel_embedding(mel_inputs) + model.mel_pos_embedding(mel_inputs)
 
-    text_inputs_aligned, text_targets = model.build_aligned_inputs_and_targets(
-        text_inputs, model.start_text_token, model.stop_text_token
+    # Text padding sits between the text and the mel codes, so it has to be masked out.
+    # Inference never has such padding, and it would otherwise leak into the mel positions.
+    cond_mask = torch.ones(conds.shape[:2], dtype=torch.bool, device=conds.device)
+    hidden = model.gpt(
+        inputs_embeds=torch.cat((conds, text_emb, mel_emb), dim=1),
+        attention_mask=torch.cat((cond_mask, text_mask, mel_mask), dim=1).long(),
+        return_dict=True,
+    ).last_hidden_state
+    hidden = model.final_norm(hidden[:, conds.shape[1]:])
+    text_hidden, mel_hidden = hidden.split((text_inputs.shape[1], mel_inputs.shape[1]), dim=1)
+
+    text_sum = F.cross_entropy(
+        model.text_head(text_hidden).transpose(1, 2), text_targets,
+        ignore_index=IGNORE_INDEX, reduction="sum",
     )
-    text_emb = model.text_embedding(text_inputs_aligned) + model.text_pos_embedding(text_inputs_aligned)
-
-    mel_codes_aligned, mel_targets = model.build_aligned_inputs_and_targets(
-        mel_codes, model.start_mel_token, model.stop_mel_token
+    mel_sum = F.cross_entropy(
+        model.mel_head(mel_hidden).transpose(1, 2), mel_targets,
+        ignore_index=IGNORE_INDEX, reduction="sum",
     )
-    mel_emb = model.mel_embedding(mel_codes_aligned) + model.mel_pos_embedding(mel_codes_aligned)
+    n_text = int((text_targets != IGNORE_INDEX).sum())
+    n_mel = int((mel_targets != IGNORE_INDEX).sum())
+    return text_sum, mel_sum, n_text, n_mel
 
-    text_logits, mel_logits = model.get_logits(
-        conds, text_emb, model.text_head, mel_emb, model.mel_head,
-        get_attns=False, return_latent=False,
-    )
 
-    text_loss = F.cross_entropy(text_logits, text_targets, ignore_index=model.stop_text_token)
-    mel_loss = F.cross_entropy(mel_logits, mel_targets, ignore_index=model.stop_mel_token)
-    loss = text_weight * text_loss + (1.0 - text_weight) * mel_loss
-
-    return loss, {
-        "loss": loss.item(),
-        "text_loss": text_loss.item(),
-        "mel_loss": mel_loss.item(),
-    }
+@torch.no_grad()
+def evaluate(
+    model: nn.Module, speaker_cond: torch.Tensor, loader: DataLoader, device: str,
+) -> tuple[float, float]:
+    """Return per-token (text loss, mel loss) over the loader, independent of batch size."""
+    model.eval()
+    totals = np.zeros(4)
+    for batch in loader:
+        batch = {k: v.to(device) for k, v in batch.items()}
+        text_sum, mel_sum, n_text, n_mel = training_forward(model, speaker_cond, batch)
+        totals += (text_sum.item(), mel_sum.item(), n_text, n_mel)
+    return float(totals[0] / totals[2]), float(totals[1] / totals[3])
 
 
 def create_loraplus_optimizer(
     model: nn.Module,
-    speaker_cond: nn.Parameter,
     lr: float,
     loraplus_lr_ratio: float,
     weight_decay: float,
 ) -> torch.optim.AdamW:
     """LoRA+ optimizer: B-matrix gets higher LR."""
-    lora_a_params: list[nn.Parameter] = []
-    lora_b_params: list[nn.Parameter] = []
-    other_params: list[nn.Parameter] = []
-
-    for name, param in model.named_parameters():
-        if not param.requires_grad:
-            continue
-        if "lora_A" in name:
-            lora_a_params.append(param)
-        elif "lora_B" in name:
-            lora_b_params.append(param)
-        else:
-            other_params.append(param)
-
-    param_groups: list[dict] = [
-        {"params": lora_a_params, "lr": lr, "weight_decay": weight_decay},
-        {"params": lora_b_params, "lr": lr * loraplus_lr_ratio, "weight_decay": weight_decay},
+    lora_a = [p for n, p in model.named_parameters() if p.requires_grad and "lora_A" in n]
+    lora_b = [p for n, p in model.named_parameters() if p.requires_grad and "lora_B" in n]
+    param_groups = [
+        {"params": lora_a, "lr": lr, "weight_decay": weight_decay},
+        {"params": lora_b, "lr": lr * loraplus_lr_ratio, "weight_decay": weight_decay},
     ]
-    if other_params:
-        param_groups.append({"params": other_params, "lr": lr, "weight_decay": weight_decay})
-    param_groups.append({"params": [speaker_cond], "lr": lr, "weight_decay": 0.0})
-
     return torch.optim.AdamW(param_groups)
 
 
 def main() -> None:
     args = parse_args()
 
-    indextts_dir = Path(args.indextts_dir).resolve()
-    sys.path.insert(0, str(indextts_dir))
+    indextts_dir, ckpt_dir = resolve_paths(args.indextts_dir, args.checkpoint_dir)
 
     from omegaconf import OmegaConf
-    from peft import LoraConfig, get_peft_model
-    from indextts.gpt.model_v2 import UnifiedVoice
-    from indextts.utils.checkpoint import load_checkpoint
 
-    ckpt_dir = Path(args.checkpoint_dir) if args.checkpoint_dir else indextts_dir / "checkpoints"
-    cfg_path = ckpt_dir / "config.yaml"
     data_dir = Path(args.data_dir)
     output_dir = Path(args.output_dir) if args.output_dir else indextts_dir / "results" / "lora"
-    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    device = args.device or default_device()
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     print(">> Loading config & model...")
-    cfg = OmegaConf.load(str(cfg_path))
-    gpt = UnifiedVoice(**cfg.gpt)
-    load_checkpoint(gpt, str(ckpt_dir / cfg.gpt_checkpoint))
-    gpt = gpt.to(device)
-    gpt.train()
-
-    for param in gpt.parameters():
-        param.requires_grad = False
-
-    # Monkey-patch: IndexTTS deletes gpt.wte but PEFT needs it
-    gpt.gpt.wte = nn.Embedding(1, 1)
-    gpt.gpt.config.gradient_checkpointing = False
-
-    lora_config = LoraConfig(
-        r=args.lora_r,
-        lora_alpha=args.lora_alpha,
-        lora_dropout=args.lora_dropout,
-        bias="none",
-        target_modules=["attn.c_attn", "attn.c_proj", "mlp.c_fc", "mlp.c_proj"],
-    )
-    gpt.gpt = get_peft_model(gpt.gpt, lora_config)
-
-    if hasattr(gpt.gpt.base_model.model, "wte"):
-        gpt.gpt.base_model.model.wte.weight.requires_grad = False
-
+    cfg = OmegaConf.load(str(ckpt_dir / "config.yaml"))
+    gpt = load_gpt(cfg, ckpt_dir, device)
+    attach_lora(gpt, args.lora_r, args.lora_alpha, args.lora_dropout)
     gpt.gpt.print_trainable_parameters()
 
-    # Learnable speaker condition
-    medoid_condition = np.load(str(data_dir / "medoid_condition.npy"))
-    speaker_cond = nn.Parameter(
-        torch.from_numpy(medoid_condition).float().to(device),
-        requires_grad=True,
-    )
-
-    n_lora = sum(p.numel() for _, p in gpt.named_parameters() if p.requires_grad)
-    n_total = sum(p.numel() for p in gpt.parameters())
-    n_trainable = n_lora + speaker_cond.numel()
-    print(f">> Trainable: {n_trainable:,} / {n_total:,} ({100 * n_trainable / n_total:.2f}%)")
+    # Fixed speaker condition. Inference derives its condition from the reference audio,
+    # so a condition learned here could not be carried over to the merged model.
+    speaker_cond = torch.from_numpy(np.load(str(data_dir / "medoid_condition.npy"))).float().to(device)
 
     # Data
     train_ds = FinetuneDataset(data_dir / "metadata_train.jsonl")
     val_ds = FinetuneDataset(data_dir / "metadata_val.jsonl")
     print(f">> Train: {len(train_ds)}, Val: {len(val_ds)}")
+    if not len(train_ds) or not len(val_ds):
+        sys.exit(">> ERROR: Both the training and validation splits need at least one clip")
 
     train_loader = DataLoader(
         train_ds, batch_size=args.batch_size, shuffle=True,
@@ -271,7 +256,7 @@ def main() -> None:
 
     # Optimizer & scheduler
     optimizer = create_loraplus_optimizer(
-        gpt, speaker_cond, args.lr, args.lora_plus_ratio, args.weight_decay,
+        gpt, args.lr, args.lora_plus_ratio, args.weight_decay,
     )
 
     total_steps = args.epochs * len(train_loader)
@@ -279,7 +264,7 @@ def main() -> None:
 
     def lr_lambda(step: int) -> float:
         if step < warmup_steps:
-            return step / max(1, warmup_steps)
+            return (step + 1) / (warmup_steps + 1)
         progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
         return 0.5 * (1.0 + math.cos(math.pi * progress))
 
@@ -287,7 +272,7 @@ def main() -> None:
 
     # Training loop
     best_val_loss = float("inf")
-    all_params = list(gpt.parameters()) + [speaker_cond]
+    trainable_params = [p for p in gpt.parameters() if p.requires_grad]
     log_file = open(output_dir / "train.log", "w", encoding="utf-8")
 
     def log(msg: str) -> None:
@@ -308,43 +293,33 @@ def main() -> None:
 
             for step, batch in enumerate(train_loader, 1):
                 batch = {k: v.to(device) for k, v in batch.items()}
-                loss, metrics = training_forward(gpt, speaker_cond, batch, args.text_weight)
+                text_sum, mel_sum, n_text, n_mel = training_forward(gpt, speaker_cond, batch)
+                text_loss, mel_loss = text_sum / n_text, mel_sum / n_mel
+                loss = args.text_weight * text_loss + (1.0 - args.text_weight) * mel_loss
 
                 optimizer.zero_grad()
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(all_params, args.max_grad_norm)
+                torch.nn.utils.clip_grad_norm_(trainable_params, args.max_grad_norm)
                 optimizer.step()
                 scheduler.step()
 
-                epoch_losses.append(metrics["loss"])
-                epoch_mel_losses.append(metrics["mel_loss"])
+                epoch_losses.append(loss.item())
+                epoch_mel_losses.append(mel_loss.item())
 
-                if step % 5 == 0 or step == len(train_loader):
+                if step % LOG_EVERY_STEPS == 0 or step == len(train_loader):
                     lr_current = scheduler.get_last_lr()[0]
                     log(
                         f"  Epoch {epoch}/{args.epochs} Step {step}/{len(train_loader)} | "
-                        f"loss={metrics['loss']:.4f} mel={metrics['mel_loss']:.4f} "
-                        f"text={metrics['text_loss']:.4f} lr={lr_current:.2e}"
+                        f"loss={epoch_losses[-1]:.4f} mel={epoch_mel_losses[-1]:.4f} "
+                        f"text={text_loss.item():.4f} lr={lr_current:.2e}"
                     )
 
             train_loss = np.mean(epoch_losses)
             train_mel = np.mean(epoch_mel_losses)
             elapsed = time.time() - t_start
 
-            # Validate
-            gpt.eval()
-            val_losses: list[float] = []
-            val_mel_losses: list[float] = []
-
-            with torch.no_grad():
-                for batch in val_loader:
-                    batch = {k: v.to(device) for k, v in batch.items()}
-                    _, metrics = training_forward(gpt, speaker_cond, batch, args.text_weight)
-                    val_losses.append(metrics["loss"])
-                    val_mel_losses.append(metrics["mel_loss"])
-
-            val_loss = np.mean(val_losses) if val_losses else float("inf")
-            val_mel = np.mean(val_mel_losses) if val_mel_losses else float("inf")
+            val_text, val_mel = evaluate(gpt, speaker_cond, val_loader, device)
+            val_loss = args.text_weight * val_text + (1.0 - args.text_weight) * val_mel
 
             log(
                 f">> Epoch {epoch}/{args.epochs} | "
@@ -359,7 +334,9 @@ def main() -> None:
                     k: v.cpu() for k, v in gpt.gpt.state_dict().items()
                     if "lora_" in k
                 },
-                "speaker_cond": speaker_cond.detach().cpu(),
+                "lora_config": {
+                    "r": args.lora_r, "alpha": args.lora_alpha, "dropout": args.lora_dropout,
+                },
                 "val_loss": val_loss,
                 "val_mel_loss": val_mel,
             }

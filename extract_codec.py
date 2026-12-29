@@ -23,17 +23,33 @@ import torch
 import torchaudio
 from tqdm import tqdm
 
+from lora_common import default_device, load_gpt, resolve_paths
+
+SAMPLE_RATE = 16000
+SPLIT_SEED = 42
+
 
 def load_manifest(manifest_path: Path) -> dict[str, str]:
     """Load TSV manifest -> {filename_stem: transcription}."""
     mapping: dict[str, str] = {}
-    with open(manifest_path, encoding="utf-8") as f:
+    with open(manifest_path, encoding="utf-8-sig") as f:
         for line in f:
             parts = line.strip().split("\t")
             if len(parts) >= 2:
                 stem = Path(parts[0]).stem
                 mapping[stem] = parts[1]
     return mapping
+
+
+def to_mono(audio: torch.Tensor) -> torch.Tensor:
+    """Downmix (channels, samples) audio to (samples,)."""
+    return audio.mean(dim=0)
+
+
+def pick_val_indices(n_clips: int, val_ratio: float) -> set[int]:
+    """Choose validation clips, keeping at least one clip in each split."""
+    n_val = min(max(1, int(n_clips * val_ratio)), n_clips - 1)
+    return set(np.random.RandomState(SPLIT_SEED).permutation(n_clips)[:n_val].tolist())
 
 
 def parse_args() -> argparse.Namespace:
@@ -64,24 +80,20 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
 
-    indextts_dir = Path(args.indextts_dir).resolve()
-    sys.path.insert(0, str(indextts_dir))
+    indextts_dir, ckpt_dir = resolve_paths(args.indextts_dir, args.checkpoint_dir)
 
     # Lazy imports after sys.path setup
     from omegaconf import OmegaConf
     from transformers import SeamlessM4TFeatureExtractor
-    from indextts.gpt.model_v2 import UnifiedVoice
     from indextts.utils.maskgct_utils import build_semantic_model, build_semantic_codec
-    from indextts.utils.checkpoint import load_checkpoint
     from indextts.utils.front import TextNormalizer, TextTokenizer
     import safetensors.torch
 
-    ckpt_dir = Path(args.checkpoint_dir) if args.checkpoint_dir else indextts_dir / "checkpoints"
     cfg_path = ckpt_dir / "config.yaml"
     audio_dir = Path(args.audio_dir)
     manifest_path = Path(args.manifest)
     output_dir = Path(args.output_dir) if args.output_dir else indextts_dir / "data" / "ft_data"
-    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    device = args.device or default_device()
 
     print(f">> Config: {cfg_path}")
     cfg = OmegaConf.load(str(cfg_path))
@@ -106,9 +118,7 @@ def main() -> None:
     semantic_codec.eval()
 
     print(">> Loading GPT model...")
-    gpt = UnifiedVoice(**cfg.gpt)
-    load_checkpoint(gpt, str(ckpt_dir / cfg.gpt_checkpoint))
-    gpt = gpt.to(device)
+    gpt = load_gpt(cfg, ckpt_dir, device)
     gpt.eval()
 
     print(">> Loading BPE tokenizer...")
@@ -119,7 +129,7 @@ def main() -> None:
 
     # Load manifest & collect WAV files
     manifest = load_manifest(manifest_path)
-    wav_files = sorted(audio_dir.glob("*.wav"))
+    wav_files = sorted(p for p in audio_dir.iterdir() if p.suffix.lower() == ".wav")
     print(f">> Found {len(wav_files)} WAV files in {audio_dir}")
 
     # Process each clip
@@ -144,17 +154,22 @@ def main() -> None:
             skipped += 1
             continue
 
-        if sr != 16000:
+        text_token_ids = tokenizer.convert_tokens_to_ids(tokenizer.tokenize(text))
+        if not 0 < len(text_token_ids) <= gpt.max_text_tokens:
+            print(f"  SKIP ({len(text_token_ids)} text tokens): {stem}")
+            skipped += 1
+            continue
+
+        audio_16k = to_mono(audio)
+        if sr != SAMPLE_RATE:
             if sr not in resamplers:
-                resamplers[sr] = torchaudio.transforms.Resample(sr, 16000)
-            audio_16k = resamplers[sr](audio)
-        else:
-            audio_16k = audio
+                resamplers[sr] = torchaudio.transforms.Resample(sr, SAMPLE_RATE)
+            audio_16k = resamplers[sr](audio_16k)
 
         with torch.no_grad():
             inputs = extract_features(
-                audio_16k.squeeze(0).numpy(),
-                sampling_rate=16000,
+                audio_16k.numpy(),
+                sampling_rate=SAMPLE_RATE,
                 return_tensors="pt",
             )
             input_features = inputs["input_features"].to(device)
@@ -170,6 +185,10 @@ def main() -> None:
 
             codes, _ = semantic_codec.quantize(feat)
             codes_np = codes.squeeze(0).cpu().numpy().astype(np.int16)
+            if len(codes_np) > gpt.max_mel_tokens:
+                print(f"  SKIP ({len(codes_np)} mel codes): {stem}")
+                skipped += 1
+                continue
 
             feat_dt = feat.transpose(1, 2)
             cond_lengths = torch.tensor([feat_dt.shape[-1]], device=device)
@@ -181,8 +200,6 @@ def main() -> None:
             emo_vec = gpt.emo_layer(emo_vec)
             emo_vec_np = emo_vec.squeeze(0).cpu().float().numpy()
 
-        text_tokens_list = tokenizer.tokenize(text)
-        text_token_ids = tokenizer.convert_tokens_to_ids(text_tokens_list)
         text_tokens_np = np.array(text_token_ids, dtype=np.int32)
 
         out_path = output_dir / f"{stem}.npz"
@@ -199,7 +216,7 @@ def main() -> None:
             "stem": stem,
             "audio": str(wav_path),
             "text": text,
-            "npz": str(out_path),
+            "npz": out_path.name,
             "duration": round(duration, 4),
             "n_codes": len(codes_np),
             "n_text_tokens": len(text_tokens_np),
@@ -207,9 +224,8 @@ def main() -> None:
 
     print(f"\n>> Processed: {len(all_entries)}, Skipped: {skipped}")
 
-    if not all_entries:
-        print(">> ERROR: No clips processed. Check manifest and audio directory.")
-        sys.exit(1)
+    if len(all_entries) < 2:
+        sys.exit(">> ERROR: Need at least 2 usable clips. Check manifest and audio directory.")
 
     # Compute medoid condition
     print(">> Computing medoid condition...")
@@ -220,13 +236,10 @@ def main() -> None:
     medoid_idx = int(np.argmin(dist_sums))
     medoid_condition = cond_stack[medoid_idx]
     np.save(str(output_dir / "medoid_condition.npy"), medoid_condition)
-    print(f"  Medoid clip: {all_entries[medoid_idx]['stem']} (index {medoid_idx})")
+    print(f"  Medoid clip: {all_entries[medoid_idx]['stem']} (recommended reference audio)")
 
     # Train/val split
-    n_val = max(1, int(len(all_entries) * args.val_ratio))
-    rng = np.random.RandomState(42)
-    indices = rng.permutation(len(all_entries))
-    val_indices = set(indices[:n_val])
+    val_indices = pick_val_indices(len(all_entries), args.val_ratio)
 
     train_entries = [e for i, e in enumerate(all_entries) if i not in val_indices]
     val_entries = [e for i, e in enumerate(all_entries) if i in val_indices]
