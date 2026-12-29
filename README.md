@@ -9,7 +9,8 @@ IndexTTS-2 uses a GPT-2 backbone (`UnifiedVoice`) to predict semantic mel codes 
 - **LoRA targets**: `attn.c_attn`, `attn.c_proj`, `mlp.c_fc`, `mlp.c_proj` (4 modules × 24 layers = 96 adapted weight matrices)
 - **LoRA+**: B-matrix gets 8× the base learning rate for faster convergence
 - **Dual CE loss**: `0.1 × CE(text) + 0.9 × CE(mel)` — mel prediction is the primary objective
-- **Learnable speaker condition**: Initialized from the medoid of all training clips' speaker embeddings
+- **Stop-token training**: The end-of-speech token is part of the loss, so the adapted model still knows when to stop
+- **Fixed speaker condition**: The medoid of all training clips' speaker latents, matching inference with a single reference clip
 
 ## Requirements
 
@@ -17,9 +18,14 @@ IndexTTS-2 uses a GPT-2 backbone (`UnifiedVoice`) to predict semantic mel codes 
 - CUDA GPU (8GB+ VRAM recommended)
 - [IndexTTS-2](https://github.com/index-tts/index-tts) installed with checkpoints downloaded
 
+Run the scripts inside the IndexTTS-2 virtual environment. It already provides PyTorch, Transformers and the other shared libraries at the versions IndexTTS-2 pins, so `requirements.txt` only adds PEFT:
+
 ```bash
-pip install -r requirements.txt
+cd /path/to/index-tts
+uv pip install -r /path/to/index-tts-2-lora/requirements.txt
 ```
+
+Then activate that environment (`source .venv/bin/activate`, or `.venv\Scripts\activate` on Windows) before running the commands below.
 
 ## Quick Start
 
@@ -27,7 +33,7 @@ pip install -r requirements.txt
 
 Create a TSV file mapping audio filenames to transcriptions:
 
-```
+```text
 clip_001.wav	Hello, how are you today?
 clip_002.wav	The weather is nice outside.
 ```
@@ -42,7 +48,7 @@ python extract_codec.py \
   --output-dir /path/to/features
 ```
 
-This extracts semantic codes, speaker conditioning latents, emotion vectors, and text tokens for each clip.
+This extracts semantic codes, speaker conditioning latents, emotion vectors, and text tokens for each clip. It also prints the medoid clip, which is the recommended reference audio for inference.
 
 ### Step 3: Train LoRA
 
@@ -67,12 +73,14 @@ python merge.py \
   --test-text "Hello, this is a test."
 ```
 
-The merged model replaces the base GPT checkpoint for inference.
+The LoRA rank and alpha are read from the checkpoint. The merged model replaces the base GPT checkpoint for inference: set `gpt_checkpoint` in `config.yaml` to the merged file.
+
+> **Upgrading:** LoRA checkpoints trained before the stop-token fix can fail to end speech reliably. Retrain them with the current `train.py`; previously extracted features can be reused.
 
 ## Hyperparameter Reference
 
 | Parameter | Default | Description |
-|-----------|---------|-------------|
+| --- | --- | --- |
 | `--lora-r` | 16 | LoRA rank |
 | `--lora-alpha` | 32 | LoRA scaling factor |
 | `--lora-dropout` | 0.1 | LoRA dropout |
@@ -88,7 +96,7 @@ The merged model replaces the base GPT checkpoint for inference.
 
 ## Security Note
 
-This tool uses `torch.load(weights_only=False)` to load checkpoints. Only use checkpoint files (`.pt`, `.pth`) from sources you trust, as malicious files could execute arbitrary code during loading.
+LoRA checkpoints are loaded with `torch.load(weights_only=True)`. The base model is loaded by IndexTTS-2 itself, so only use base checkpoints (`.pt`, `.pth`) from sources you trust.
 
 ## Tips
 
@@ -99,7 +107,7 @@ This tool uses `torch.load(weights_only=False)` to load checkpoints. Only use ch
 
 ## Architecture Details
 
-```
+```text
 IndexTTS-2 GPT (UnifiedVoice)
 ├── text_embedding + text_pos_embedding
 ├── mel_embedding + mel_pos_embedding
@@ -115,6 +123,14 @@ IndexTTS-2 GPT (UnifiedVoice)
 └── emo_conditioning_encoder
 ```
 
+## Development
+
+The tests use a tiny randomly initialized model and need no checkpoints or GPU. Run them in the same environment:
+
+```bash
+python -m unittest discover -s tests
+```
+
 ## License
 
 MIT
@@ -128,5 +144,7 @@ IndexTTS-2 の GPT モデルに LoRA ファインチューニングを適用し�
 1. **特徴量抽出**: `extract_codec.py` — WAVファイルからセマンティックコード・話者条件ベクトル・感情ベクトル・テキストトークンを事前計算
 2. **LoRA学習**: `train.py` — GPT-2 の全 Attention/MLP 層に LoRA を適用し、デュアル CE ロスで学習
 3. **マージ**: `merge.py` — LoRA 重みをベースモデルに統合し、推論用モデルを生成
+
+IndexTTS-2 の仮想環境に `requirements.txt`（PEFT のみ）を追加して実行してください。停止トークンの修正より前に学習した LoRA は、発話を正しく終えられないことがあるため再学習を推奨します（抽出済みの特徴量は再利用できます）。
 
 詳細な引数は各スクリプトの `--help` を参照してください。
